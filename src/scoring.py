@@ -66,7 +66,10 @@ class PolicyConfig:
         return cut if cut <= self.med_cutoff <= 1.0 and 0.0 <= self.churn_cutoff <= 1.0 else None
 
 
-def _verified_sha(path: Path, env_name: str) -> str:
+def _verified_sha(path: Path, env_name: str) -> Optional[str]:
+    """SHA-256 of an existing artefact (fail closed on mismatch); None if the file is absent."""
+    if not path.is_file():
+        return None
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     expected = (os.environ.get(env_name) or "").strip().lower()
     if expected and expected != digest:
@@ -95,12 +98,16 @@ class ScoringEngine:
         model_path, metrics_path = Path(model_dir) / "xgb_model.joblib", Path(model_dir) / "metrics.joblib"
         # verify BEFORE unpickling
         model_sha = _verified_sha(model_path, "ACDC_MODEL_SHA256")
-        _verified_sha(metrics_path, "ACDC_METRICS_SHA256")
-        self.model = joblib.load(model_path)
-        self.metrics = joblib.load(metrics_path)
+        metrics_sha = _verified_sha(metrics_path, "ACDC_METRICS_SHA256")
+        loaded = model_sha is not None and metrics_sha is not None
+        self.model = joblib.load(model_path) if loaded else None
+        self.metrics = joblib.load(metrics_path) if loaded else None
         self.policy = policy if policy is not None else PolicyConfig.from_env()
         self.scorer = scorer
-        if scorer is None:
+        if scorer is None and not loaded:
+            log.warning("model artefacts missing in %s; every applicant goes to MANUAL_REVIEW", model_dir)
+            self.model_status, self.model_version = "NO_MODEL_LOADED", "none"
+        elif scorer is None:
             self.model_status, self.model_version = "LEGACY_PROTOTYPE", f"legacy-loanapproved-{model_sha[:8]}"
         else:
             if not scorer_version:
@@ -154,12 +161,15 @@ class ScoringEngine:
 
         if self.is_thin_file(p, as_of):
             out = P.build_decision_payload(is_thin_file=True, as_of_date=as_of)
-            return ScoreResponse(decision=out["decision"], reasons=out["reasons"], **base)
+            missing = ["MODEL_NOT_LOADED"] if self.model_status == "NO_MODEL_LOADED" else []
+            return ScoreResponse(decision=out["decision"], reasons=out["reasons"] + missing, **base)
 
         evidence = self._evidence_codes(p)
         p_default = p_churn = None
         blockers = []
-        if self.scorer is None:
+        if self.model_status == "NO_MODEL_LOADED":
+            blockers.append("MODEL_NOT_LOADED")
+        elif self.scorer is None:
             blockers += ["LEGACY_PROTOTYPE_MODEL", "CHURN_MODEL_PENDING"]
         else:
             p_default, p_churn = self.scorer(p)

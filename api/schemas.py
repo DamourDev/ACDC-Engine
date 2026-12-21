@@ -54,6 +54,6 @@ class ScoreResponse(BaseModel):
     p_churn: Optional[float] = Field(None, ge=0, le=1)
     reasons: list[str]
     model_version: str
-    model_status: Literal["LEGACY_PROTOTYPE", "CALIBRATED_SHADOW"]
+    model_status: Literal["LEGACY_PROTOTYPE", "CALIBRATED_SHADOW", "NO_MODEL_LOADED"]
     as_of_date: date
     policy_status: Literal["POLICY_CONFIGURED", "POLICY_UNCONFIGURED"]

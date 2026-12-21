@@ -20,9 +20,9 @@ TEST_POLICY = PolicyConfig(margin=0.1, loss=0.4, med_cutoff=0.5, churn_cutoff=0.
 
 
 @pytest.fixture(autouse=True)
-def engine(monkeypatch):
+def engine(monkeypatch, model_dir):
     """Offline, unconfigured engine by default."""
-    e = ScoringEngine(policy=PolicyConfig(), slopes=SLOPES)
+    e = ScoringEngine(policy=PolicyConfig(), slopes=SLOPES, model_dir=model_dir)
     monkeypatch.setattr(main.app.state, "engine", e)
     return e
 
@@ -42,16 +42,16 @@ def test_unconfigured_policy_is_manual_review():
     assert body["p_default"] is None and body["p_churn"] is None and body["tier"] is None
 
 
-def test_configured_policy_with_legacy_model_still_manual_review(monkeypatch):
-    monkeypatch.setattr(main.app.state, "engine", ScoringEngine(policy=TEST_POLICY, slopes=SLOPES))
+def test_configured_policy_with_legacy_model_still_manual_review(monkeypatch, model_dir):
+    monkeypatch.setattr(main.app.state, "engine", ScoringEngine(policy=TEST_POLICY, slopes=SLOPES, model_dir=model_dir))
     body = client.post("/predict", json=VALID).json()
     assert body["decision"] == "MANUAL_REVIEW" and body["policy_status"] == "POLICY_CONFIGURED"
     assert "CHURN_MODEL_PENDING" in body["reasons"]
 
 
-def test_injected_calibrated_scorer_recommends(monkeypatch):
+def test_injected_calibrated_scorer_recommends(monkeypatch, model_dir):
     monkeypatch.setattr(main.app.state, "engine", ScoringEngine(
-        policy=TEST_POLICY, slopes=SLOPES, scorer=lambda p: (0.05, 0.1), scorer_version="test-v1"))
+        policy=TEST_POLICY, slopes=SLOPES, scorer=lambda p: (0.05, 0.1), scorer_version="test-v1", model_dir=model_dir))
     r = client.post("/predict", json=VALID)
     body = r.json()
     assert r.status_code == 200
@@ -95,3 +95,21 @@ def test_batch_preserves_order_and_reports_row_errors():
 def test_oversized_batch(monkeypatch):
     monkeypatch.setattr(main, "MAX_BATCH_SIZE", 2)
     assert client.post("/predict_batch", json=[VALID] * 3).status_code == 422
+
+
+def test_missing_model(monkeypatch, tmp_path):
+    monkeypatch.setattr(main.app.state, "engine",
+                        ScoringEngine(policy=PolicyConfig(), slopes=SLOPES, model_dir=tmp_path))
+    assert client.get("/health").json()["model_status"] == "NO_MODEL_LOADED"
+    r = client.post("/predict", json=VALID)
+    assert r.status_code == 200
+    assert r.json()["decision"] == "MANUAL_REVIEW" and "MODEL_NOT_LOADED" in r.json()["reasons"]
+    thin = client.post("/predict", json={}).json()
+    assert thin["reasons"] == ["INSUFFICIENT_TELEMETRY", "MODEL_NOT_LOADED"]
+
+
+def test_checksum_mismatch_fails_closed_with_one_file_missing(monkeypatch, tmp_path):
+    (tmp_path / "xgb_model.joblib").write_bytes(b"x")
+    monkeypatch.setenv("ACDC_MODEL_SHA256", "0" * 64)
+    with pytest.raises(RuntimeError, match="checksum"):
+        ScoringEngine(policy=PolicyConfig(), slopes={}, model_dir=tmp_path)

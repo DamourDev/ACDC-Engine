@@ -1,5 +1,5 @@
 import pytest
-from api.main import calculate_erm
+from src.features import compute_legacy_erm as calculate_erm
 
 def test_calculate_erm():
     # Test average case (50% slope, 50% delay)

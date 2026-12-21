@@ -16,8 +16,8 @@ client = TestClient(main.app)
 
 
 @pytest.fixture
-def engine(monkeypatch):
-    e = ScoringEngine(policy=PolicyConfig(), slopes=SLOPES)
+def engine(monkeypatch, model_dir):
+    e = ScoringEngine(policy=PolicyConfig(), slopes=SLOPES, model_dir=model_dir)
     monkeypatch.setattr(main.app.state, "engine", e)
     return e
 
@@ -37,10 +37,10 @@ def test_predict_latency_p95(engine):
     assert p95 <= 500
 
 
-def test_checksum_mismatch_fails_closed(monkeypatch):
+def test_checksum_mismatch_fails_closed(monkeypatch, model_dir):
     monkeypatch.setenv("ACDC_MODEL_SHA256", "0" * 64)
     with pytest.raises(RuntimeError, match="checksum"):
-        ScoringEngine(policy=PolicyConfig(), slopes={})
+        ScoringEngine(policy=PolicyConfig(), slopes={}, model_dir=model_dir)
 
 
 def test_drift_detection():
@@ -73,13 +73,18 @@ def test_time_split_keeps_farmers_apart():
     assert not set(train.farmer_id) & set(test.farmer_id)
 
 
+def _live_hashes():
+    paths = {n: retrain.API_DIR / n for n in retrain.ARTIFACTS}
+    return {n: retrain.sha256(p) if p.is_file() else None for n, p in paths.items()}
+
+
 def test_stage_approve_rollback(tmp_path):
     live = tmp_path / "api"
     live.mkdir()
     for n in retrain.ARTIFACTS:
         (live / n).write_bytes(f"old-{n}".encode("utf-8"))
     before = {n: retrain.sha256(live / n) for n in retrain.ARTIFACTS}
-    real = {n: retrain.sha256(retrain.API_DIR / n) for n in retrain.ARTIFACTS}
+    real = _live_hashes()
     models = tmp_path / "models"
     retrain.stage({"m": 1}, {}, "bad", models, gate={"passed": False})
     with pytest.raises(RuntimeError, match="gate"):
@@ -92,7 +97,7 @@ def test_stage_approve_rollback(tmp_path):
     assert retrain.sha256(live / "xgb_model.joblib") == retrain.sha256(vdir / "xgb_model.joblib")
     retrain.main(["--rollback", "--models-dir", str(models), "--live-dir", str(live)])
     assert {n: retrain.sha256(live / n) for n in retrain.ARTIFACTS} == before
-    assert {n: retrain.sha256(retrain.API_DIR / n) for n in retrain.ARTIFACTS} == real
+    assert _live_hashes() == real
 
 
 def test_tampered_version_rejected(tmp_path):
