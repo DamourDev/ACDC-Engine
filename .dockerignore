@@ -1,0 +1,7 @@
+# allow-list: only what the Dockerfile copies reaches the build context
+*
+!requirements.txt
+!src/*.py
+!api/*.py
+!db/*.py
+!mlops/*.py

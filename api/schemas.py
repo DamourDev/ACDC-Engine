@@ -36,6 +36,8 @@ class FarmerProfile(BaseModel):
     SeasonB_Transactions: Optional[float] = Field(None, ge=0)
     SeasonC_Transactions: Optional[float] = Field(None, ge=0)
     as_of_date: Optional[date] = None
+    # Context lookup only (never a model feature): "A"/"B"/"C" or a label such as "2023/24-A".
+    season: Optional[str] = Field(None, pattern=r"^(\d{4}/\d{2}-)?[ABC]$")
 
     @field_validator("as_of_date")
     @classmethod

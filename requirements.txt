@@ -66,3 +66,4 @@ shapely==2.2.0
 affine==3.0.1
 httpx==0.28.1
 python-dotenv==1.2.4
+psycopg[binary]==3.3.10

@@ -1,0 +1,51 @@
+# Secrets come from .env (see .env.example); nothing is hardcoded here.
+services:
+  db:
+    image: postgis/postgis:18-3.7
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set in .env}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      ACDC_MAX_BATCH_SIZE: ${ACDC_MAX_BATCH_SIZE:-500}
+      ACDC_DATA_RELEASE_TAG: ${ACDC_DATA_RELEASE_TAG:-data-v2}
+      ACDC_DATA_URL: ${ACDC_DATA_URL:-}
+      ACDC_MODEL_BUNDLE_DIR: ${ACDC_MODEL_BUNDLE_DIR:-}
+      ACDC_BUNDLE_MANIFEST_SHA256: ${ACDC_BUNDLE_MANIFEST_SHA256:-}
+      ACDC_REQUIRE_MANIFEST_SHA256: ${ACDC_REQUIRE_MANIFEST_SHA256:-true}
+      ACDC_ALLOW_FAILED_GATES_SHADOW: ${ACDC_ALLOW_FAILED_GATES_SHADOW:-false}
+      ACDC_MARGIN: ${ACDC_MARGIN:-}
+      ACDC_LOSS: ${ACDC_LOSS:-}
+      ACDC_MED_CUTOFF: ${ACDC_MED_CUTOFF:-}
+      ACDC_CHURN_CUTOFF: ${ACDC_CHURN_CUTOFF:-}
+      ACDC_REQUIRE_AUTH: ${ACDC_REQUIRE_AUTH:-true}
+      ACDC_LENDER_API_KEYS: ${ACDC_LENDER_API_KEYS:?set in .env}
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+volumes:
+  pgdata:
