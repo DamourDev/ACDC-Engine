@@ -81,7 +81,8 @@ def _verified_sha(path: Path, env_name: str) -> Optional[str]:
 
 # ---------------------------------------------------------------- calibrated bundles (pickle-free)
 # Features a /predict request can supply. Gender and District are deliberately not model features.
-SERVABLE_FEATURES = tuple(f for f in INPUT_FIELDS if f not in ("Gender", "District", "as_of_date")) + ("slope_deg",)
+SERVABLE_FEATURES = tuple(f for f in INPUT_FIELDS
+                          if f not in ("Gender", "District", "as_of_date", "season")) + F.CONTEXT_FEATURES
 TARGETS = ("default", "churn")
 
 
@@ -113,14 +114,37 @@ def apply_calibrator(scores: np.ndarray, cal: dict) -> np.ndarray:
     raise ValueError(f"unknown calibration method {cal['method']!r}")
 
 
-class ModelBundle:
-    """Verified Default + Churn bundle written by src/train.py. Any inconsistency raises RuntimeError."""
+def failed_gates(manifest: dict) -> list[str]:
+    """Names of the training gates a manifest failed. A missing gate record raises KeyError."""
+    gates, fairness = manifest["gates"], manifest["fairness"]
+    failed = []
+    if gates["leakage_pass"] is not True:
+        failed.append(f"leakage (single-feature AUC > {C.LEAKAGE_AUC:.2f})")
+    eces = [c["ece"] for c in manifest["calibration"].values()]
+    if gates["ece_pass"] is not True or any(e is None or e > C.ECE_MAX for e in eces):
+        failed.append(f"calibration (ECE > {C.ECE_MAX:.2f})")
+    ratios = [g.get("ratio") for g in fairness.get("groups", {}).values()]
+    if (gates["fairness_status"] == "FAIL" or fairness.get("status") == "FAIL"
+            or any(r is not None and r < C.FAIRNESS_MIN_RATIO for r in ratios)):
+        failed.append(f"fairness (approval ratio < {C.FAIRNESS_MIN_RATIO:.2f})")
+    return failed
 
-    def __init__(self, bundle_dir):
+
+class ModelBundle:
+    """Verified Default + Churn bundle written by src/train.py.
+
+    Integrity problems raise RuntimeError; a required-but-unpinned/mismatched manifest hash and failed
+    training gates raise ValueError."""
+
+    def __init__(self, bundle_dir, allow_failed_gates_shadow: Optional[bool] = None):
         root = Path(bundle_dir)
         raw = self._read(root / "manifest.json")
         pinned = (os.environ.get("ACDC_BUNDLE_MANIFEST_SHA256") or "").strip().lower()
-        if pinned and hashlib.sha256(raw).hexdigest() != pinned:
+        actual = hashlib.sha256(raw).hexdigest()
+        if C.env_flag("ACDC_REQUIRE_MANIFEST_SHA256") and pinned != actual:
+            raise ValueError("ACDC_REQUIRE_MANIFEST_SHA256=true: ACDC_BUNDLE_MANIFEST_SHA256 is "
+                             f"{'mismatched' if pinned else 'unset'}; refusing to load")
+        if pinned and actual != pinned:
             raise RuntimeError("checksum mismatch for manifest.json; refusing to load")
         try:
             self.manifest = json.loads(raw.decode("utf-8"))
@@ -141,8 +165,16 @@ class ModelBundle:
             if unservable:
                 raise RuntimeError(f"bundle needs features the API cannot supply: {unservable}")
             self.models = {t: self._load_target(blobs, t) for t in TARGETS}
+            self.failed_gates = failed_gates(self.manifest)
         except (KeyError, ValueError, TypeError) as e:
             raise RuntimeError(f"invalid model bundle ({type(e).__name__}: {e}); refusing to load") from e
+        if allow_failed_gates_shadow is None:
+            allow_failed_gates_shadow = C.env_flag("ACDC_ALLOW_FAILED_GATES_SHADOW")
+        if self.failed_gates:
+            if not allow_failed_gates_shadow:
+                raise ValueError(f"bundle failed gates: {'; '.join(self.failed_gates)}; refusing to load "
+                                 "(ACDC_ALLOW_FAILED_GATES_SHADOW=true permits shadow-only evaluation)")
+            log.warning("loading bundle with FAILED gates for shadow evaluation: %s", "; ".join(self.failed_gates))
 
     @staticmethod
     def _read(path: Path) -> bytes:
@@ -189,17 +221,28 @@ def load_district_slopes() -> dict:
         return {}
 
 
+def load_context_tables() -> dict:
+    """The published data-v2 context tables. {} if unavailable."""
+    try:
+        from .ingest import load_processed
+        return {n: load_processed(n, cache=True, timeout=15) for n in F.CONTEXT_TABLES}
+    except Exception as e:  # offline / release unavailable: features stay missing, with a reason code
+        log.warning("context tables unavailable (%s)", type(e).__name__)
+        return {}
+
+
 class ScoringEngine:
     def __init__(self, policy: Optional[PolicyConfig] = None, model_dir: Path = MODEL_DIR,
                  slopes: Optional[dict] = None, scorer: Optional[Callable] = None,
-                 scorer_version: Optional[str] = None, bundle_dir: Optional[Path] = None):
+                 scorer_version: Optional[str] = None, bundle_dir: Optional[Path] = None,
+                 context: Optional[dict] = None, allow_failed_gates_shadow: Optional[bool] = None):
         """scorer(profile_dict) -> (p_default, p_churn) is a calibrated model (tests inject one).
         bundle_dir (or env ACDC_MODEL_BUNDLE_DIR) loads a verified bundle as the scorer; legacy joblib is skipped."""
         self.bundle = None
         if scorer is None:
             bundle_dir = bundle_dir or os.environ.get("ACDC_MODEL_BUNDLE_DIR") or None
             if bundle_dir:
-                self.bundle = ModelBundle(bundle_dir)
+                self.bundle = ModelBundle(bundle_dir, allow_failed_gates_shadow)
                 scorer, scorer_version = self.bundle, self.bundle.version
         elif bundle_dir:
             raise ValueError("pass either scorer or bundle_dir, not both")
@@ -222,6 +265,7 @@ class ScoringEngine:
                 raise ValueError("scorer_version is required with a scorer")
             self.model_status, self.model_version = "CALIBRATED_SHADOW", scorer_version
         self._slopes = slopes
+        self._context = context
 
     @property
     def policy_status(self) -> str:
@@ -232,6 +276,26 @@ class ScoringEngine:
         if self._slopes is None:
             self._slopes = load_district_slopes()
         return self._slopes
+
+    def _model_inputs(self, p: dict, as_of: date, season: Optional[str], evidence: list) -> dict:
+        """Request fields plus server-side district/season context (same helper as src/train.py)."""
+        needed = set(self.bundle.feature_names) & set(F.CONTEXT_FEATURES)
+        if not needed:
+            return p
+        context = self._context
+        # an injected/loaded slope table alone is enough when slope is the only context feature
+        if context is None and (needed != {"slope_deg"} or self._slopes is None):
+            context = load_context_tables()
+            if context:  # a failed load is retried on the next request
+                self._context = context
+        if context:
+            found = F.resolve_district_season_features(p["District"], context, season=season, as_of_date=as_of)
+            if found["is_partial_season"] and needed != {"slope_deg"}:
+                evidence.append("DQ_CONTEXT_PARTIAL_SEASON")
+            return {**p, **{n: found[n] for n in needed}}
+        if needed != {"slope_deg"}:
+            evidence.append("DQ_CONTEXT_UNAVAILABLE")
+        return {**p, **({"slope_deg": self.slopes.get(p["District"])} if "slope_deg" in needed else {})}
 
     def is_thin_file(self, profile: dict, as_of: date) -> bool:
         """Checked on raw values, before any imputation. One history row per observed season."""
@@ -264,6 +328,7 @@ class ScoringEngine:
             profile = FarmerProfile.model_validate(profile)
         p = profile.model_dump()
         as_of = p.pop("as_of_date") or date.today()
+        season = p.pop("season")
         base = dict(model_version=self.model_version, model_status=self.model_status,
                     as_of_date=as_of, policy_status=self.policy_status)
 
@@ -282,9 +347,8 @@ class ScoringEngine:
         else:
             inputs = p
             if self.bundle is not None:
-                if "slope_deg" in self.bundle.feature_names:
-                    inputs = {**p, "slope_deg": self.slopes.get(p["District"])}
-                if any(inputs.get(n) is None for n in self.bundle.feature_names):
+                inputs = self._model_inputs(p, as_of, season, evidence)
+                if any(pd.isna(inputs.get(n)) for n in self.bundle.feature_names):
                     evidence.append("DQ_MODEL_FEATURE_IMPUTED")
             p_default, p_churn = self.scorer(inputs)
             if p_churn is None:

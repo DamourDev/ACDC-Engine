@@ -11,6 +11,15 @@ import joblib
 import pytest
 
 ARTIFACTS = ("xgb_model.joblib", "metrics.joblib")
+SECURITY_ENV = ("ACDC_REQUIRE_AUTH", "ACDC_LENDER_API_KEYS", "ACDC_REQUIRE_MANIFEST_SHA256",
+                "ACDC_ALLOW_FAILED_GATES_SHADOW")
+
+
+@pytest.fixture(autouse=True)
+def default_security_env(monkeypatch):
+    """A developer's .env (loaded by api.main) must not change test behaviour."""
+    for name in SECURITY_ENV:
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture(scope="session")

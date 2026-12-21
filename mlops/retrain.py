@@ -1,4 +1,8 @@
-"""ACDC-Engine season-based retraining: stage -> gate -> human approval -> promote / rollback.
+"""LEGACY JOBLIB ONLY. Season-based retraining: stage -> gate -> human approval -> promote / rollback.
+
+This script handles only the legacy xgb_model.joblib / metrics.joblib artefacts. It does NOT train, promote or
+roll back Phase 3 calibrated bundles (.ubj/JSON): train those with src/train.py, and roll back by restoring the
+previous bundle directory and manifest SHA-256 (see docs/modeling.md).
 
     python mlops/retrain.py --force-retrain            # train into models/versions/<version>/ only
     python mlops/retrain.py --new-data season.csv      # train if drift vs. the base data

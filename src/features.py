@@ -81,6 +81,59 @@ def compute_parcel_slope(slope_deg=None, max_deg: float = 90.0, dem_lookup=None,
     return (val, src) if return_source else val
 
 
+CONTEXT_TABLES = ("admin2", "dem_district_slope", "chirps_seasonal", "s2_district_seasonal")
+CONTEXT_FEATURES = ("season_rain_mm", "peak_ndvi", "mean_ndvi", "slope_deg")
+
+
+def resolve_district_season_features(district, context: dict, season=None, as_of_date=None) -> dict:
+    """District + season context from the published tables, identical for training and serving.
+
+    `season` is a letter ("A"/"B"/"C") or a label ("2023/24-A"); omitted, the letter comes from
+    `as_of_date`. A letter selects the latest complete season of that letter (partial only if nothing
+    else exists). With `as_of_date`, rows with available_at later than it are never used.
+    Gaps stay NaN (never 0). `context` holds the CONTEXT_TABLES DataFrames."""
+    if season is None:
+        if as_of_date is None:
+            raise ValueError("season or as_of_date is required")
+        season = C.season_letter_for_date(pd.Timestamp(as_of_date))
+    letter = season[-1]
+    out = {name: np.nan for name in CONTEXT_FEATURES}
+    out.update(season_label=None if len(season) == 1 else season, is_partial_season=False,
+               slope_source=C.DEM_SOURCE_MISSING)
+    admin = context["admin2"]
+    match = admin.loc[admin["district"] == district, "pcode"]
+    if match.empty:
+        return out
+    pcode = match.iloc[0]
+
+    def usable(table, key):
+        rows = table[table[key] == pcode]
+        if as_of_date is not None and "available_at" in rows:
+            rows = rows[pd.to_datetime(rows["available_at"]) <= pd.Timestamp(as_of_date)]
+        return rows
+
+    rain = context["chirps_seasonal"]
+    rain = usable(rain[rain["admin_level"] == "district"], "admin_pcode")
+    s2 = usable(context["s2_district_seasonal"], "district_pcode")
+    if out["season_label"] is None:
+        labels = sorted({v for t in (rain, s2) for v in t["season_label"] if v.endswith(letter)})
+        complete = [v for v in labels if v not in C.PARTIAL_SEASONS]
+        out["season_label"] = (complete or labels or [None])[-1]
+    label = out["season_label"]
+    if label is not None:
+        out["is_partial_season"] = label in C.PARTIAL_SEASONS
+        for table, columns in ((rain, ("season_rain_mm",)), (s2, ("peak_ndvi", "mean_ndvi"))):
+            row = table[table["season_label"] == label]
+            if len(row):
+                for col in columns:
+                    out[col] = float(row[col].iloc[0]) if pd.notna(row[col].iloc[0]) else np.nan
+    dem = usable(context["dem_district_slope"], "admin_pcode")
+    slope, source = compute_parcel_slope(dem_lookup=dem["slope_mean_deg"].iloc[0] if len(dem) else None,
+                                         return_source=True)
+    out["slope_deg"], out["slope_source"] = (np.nan if slope is None else slope), source
+    return out
+
+
 def compute_legacy_erm(slope, delay) -> float:
     """COMPATIBILITY ONLY (tests/test_logic.py). Blended ERM is NOT a model feature.
     1 - (0.4*slope/45 + 0.6*delay/30), clipped to [0, 1]."""

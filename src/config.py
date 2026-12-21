@@ -34,6 +34,12 @@ SAS_2024_WINDOW = ("2023-09-01", "2024-09-30")
 # Seasons whose data window ends before the season does (SAS window stops 2024-09-30 => only September of 2024/25-A).
 PARTIAL_SEASONS = ("2024/25-A",)
 
+
+def season_letter_for_date(d) -> str:
+    """Canonical season letter of a date (September is in A)."""
+    return next(letter for letter, months in SEASON_MONTHS.items() if d.month in months)
+
+
 # ---------------------------------------------------------------- enums
 # Rwanda's 30 districts (HDX cod-ab-rwa adm2_name spelling).
 DISTRICTS = (
@@ -88,6 +94,16 @@ CHURN_CUTOFF = _env_float("ACDC_CHURN_CUTOFF")
 # Bump when the on-disk layout changes; the writer (src/train.py) and loader (src/scoring.py) must agree.
 BUNDLE_SCHEMA_VERSION = "1"
 STEEP_SLOPE_DEG = 20.0  # status: configured
+# promotion / serving gates (status: configured)
+ECE_MAX = 0.05
+FAIRNESS_MIN_RATIO = 0.80
+LEAKAGE_AUC = 0.90
+
+
+def env_flag(name: str) -> bool:
+    """Only an explicit "true" switches a flag on (read at call time)."""
+    return (os.environ.get(name) or "").strip().lower() == "true"
+
 
 # ---------------------------------------------------------------- endpoints
 DATA_GOV_RW_API = "https://api.data.gov.rw/api/v1/datasets/public"

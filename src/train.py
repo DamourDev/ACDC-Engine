@@ -28,6 +28,7 @@ from xgboost import XGBClassifier
 from mlops.drift import check_feature_leakage_auc
 
 from . import config as C
+from . import features as F
 from . import labels as L
 from . import policy as P
 from . import scoring as S
@@ -35,7 +36,7 @@ from . import scoring as S
 log = logging.getLogger("acdc-train")
 
 SEED = 42
-ECE_MAX, FAIRNESS_MIN_RATIO, LEAKAGE_AUC = 0.05, 0.80, 0.90
+ECE_MAX, FAIRNESS_MIN_RATIO, LEAKAGE_AUC = C.ECE_MAX, C.FAIRNESS_MIN_RATIO, C.LEAKAGE_AUC
 BOOTSTRAP_N = 1000
 SPLITS = ("train", "cal", "test", "holdout")
 TARGET_COLS = {"default": "y_default", "churn": "y_churn"}
@@ -43,7 +44,7 @@ REQUIRED = ("farmer_id", "season", "district", "as_of_date", "available_at", "de
 # never model features: identifiers, audit attributes, labels and label sources
 NON_FEATURES = set(REQUIRED) | set(TARGET_COLS.values()) | {
     "exclude_churn_reason", "gender", "Gender", "District", "is_reject", "slope_source",
-    "dpd_max", "written_off", "had_credit_t", "active_t_plus_1", "season_label", "excluded_reason"}
+    "is_partial_season", "context_season_label", "dpd_max", "written_off", "had_credit_t", "active_t_plus_1", "season_label", "excluded_reason"}
 SEASON_PATTERN = r"^\d{4}/\d{2}-[ABC]$"
 
 
@@ -114,6 +115,17 @@ def validate_extract(df: pd.DataFrame, today: date | None = None) -> pd.DataFram
     out["y_default"] = L.label_default(dflt.eq(1), False).where(~reject & dflt.notna())
     out["y_churn"] = L.label_churn(~reject, churn.eq(0), reason).where(churn.notna())
     return out
+
+
+def add_context_features(data: pd.DataFrame, context: dict) -> pd.DataFrame:
+    """Overwrite the context columns with the serving definition (district x season letter at as_of_date).
+
+    Any slope_deg in the extract is replaced: the API cannot supply parcel slope until parcel polygons exist."""
+    keys = list(zip(data["district"], data["season"].str[-1], data["as_of_date"]))
+    found = {k: F.resolve_district_season_features(k[0], context, season=k[1], as_of_date=k[2]) for k in set(keys)}
+    extra = pd.DataFrame([found[k] for k in keys], index=data.index).rename(
+        columns={"season_label": "context_season_label"})
+    return pd.concat([data.drop(columns=[c for c in extra if c in data]), extra], axis=1)
 
 
 # ---------------------------------------------------------------- splitting
@@ -282,7 +294,7 @@ def _write_json(path: Path, payload) -> None:
 
 def train_bundle(df: pd.DataFrame, out_dir, train_seasons, cal_seasons, test_seasons, holdout_districts=(),
                  feature_cols=None, margin=None, loss=None, med_cutoff=None, churn_cutoff=None,
-                 calibration="sigmoid", serve_model="xgboost", allow_leakage=False) -> dict:
+                 calibration="sigmoid", serve_model="xgboost", allow_leakage=False, context=None) -> dict:
     """Validate, split, gate, fit both targets and write the bundle. Returns the manifest."""
     if calibration not in ("sigmoid", "isotonic") or serve_model not in ("xgboost", "logistic"):
         raise ValueError("calibration must be sigmoid|isotonic and serve_model xgboost|logistic")
@@ -293,6 +305,8 @@ def train_bundle(df: pd.DataFrame, out_dir, train_seasons, cal_seasons, test_sea
         raise ValueError(f"{out} already holds a bundle; choose a new --out-dir")
 
     data = validate_extract(df)
+    if context is not None:
+        data = add_context_features(data, context)
     parts, split_report = split_extract(data, train_seasons, cal_seasons, test_seasons, holdout_districts)
     features = list(feature_cols or [c for c in data.columns if c not in NON_FEATURES])
     forbidden = sorted(set(features) & NON_FEATURES)
@@ -304,6 +318,8 @@ def train_bundle(df: pd.DataFrame, out_dir, train_seasons, cal_seasons, test_sea
     unusable = sorted(f for f, v in categories.items() if len(v) > 50 or not v)
     if unusable:
         raise ContractError(f"text columns are not usable features (empty or >50 categories): {unusable}")
+    if context is None and set(features) & set(F.CONTEXT_FEATURES):
+        log.warning("context features come from the extract; serving uses data-v2 (use --with-context for parity)")
     unservable = sorted(set(features) - set(S.SERVABLE_FEATURES))
     if unservable:
         log.warning("features the API cannot supply (bundle will not load for serving): %s", unservable)
@@ -353,6 +369,7 @@ def train_bundle(df: pd.DataFrame, out_dir, train_seasons, cal_seasons, test_sea
         "holdout_district_metrics": holdout, "cost_threshold": cutoff,
         "policy_inputs": {"margin": margin, "loss": loss, "med_cutoff": med_cutoff, "churn_cutoff": churn_cutoff},
         "data_release_tag": C.DATA_RELEASE_TAG, "split": split_report,
+        "context_source": "data_release" if context is not None else "extract",
         "gates": {"leakage_threshold": LEAKAGE_AUC, "leakage_flagged": leaks, "leakage_pass": not leaked,
                   "leakage_overridden": leaked, "ece_pass": all(c["ece_pass"] for c in calib.values()),
                   "fairness_status": fairness["status"]},
@@ -377,15 +394,22 @@ def main(argv=None) -> int:
         ap.add_argument(f"--{name}", type=float, default=env)
     ap.add_argument("--calibration", choices=("sigmoid", "isotonic"), default="sigmoid")
     ap.add_argument("--serve-model", choices=("xgboost", "logistic"), default="xgboost")
+    ap.add_argument("--with-context", action="store_true",
+                    help="join data-v2 district/season context exactly as the API does")
     ap.add_argument("--allow-leakage", action="store_true", help="save anyway; manifest records the failed gate")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     try:
         df = pd.read_parquet(a.data) if a.data.suffix == ".parquet" else \
             pd.read_csv(a.data, encoding="utf-8", dtype={"farmer_id": str})
+        context = None
+        if a.with_context:
+            context = S.load_context_tables()
+            if not context:
+                raise OSError("--with-context: context tables unavailable")
         m = train_bundle(df, a.out_dir, a.train_seasons, a.cal_seasons, a.test_seasons, a.holdout_districts,
                          a.features, a.margin, a.loss, a.med_cutoff, a.churn_cutoff, a.calibration,
-                         a.serve_model, a.allow_leakage)
+                         a.serve_model, a.allow_leakage, context)
     except (ValueError, OSError) as e:
         log.error("%s", e)
         return 1

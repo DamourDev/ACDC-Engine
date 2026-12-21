@@ -147,7 +147,8 @@ def test_served_probability_matches_training(tmp_path, serve_model):
     """Train/serve parity for both model types and isotonic calibration."""
     data = make_extract()
     T.train_bundle(data, tmp_path / "v", calibration="isotonic", serve_model=serve_model, **SEASONS)
-    engine = ScoringEngine(policy=PolicyConfig(**POLICY), slopes=SLOPES, bundle_dir=tmp_path / "v")
+    engine = ScoringEngine(policy=PolicyConfig(**POLICY), slopes=SLOPES, bundle_dir=tmp_path / "v",
+                           allow_failed_gates_shadow=True)  # tiny isotonic fit can miss the ECE gate
     r = engine.score(PROFILE)
     parts, _ = T.split_extract(T.validate_extract(data), **SEASONS)
     features = engine.bundle.feature_names
