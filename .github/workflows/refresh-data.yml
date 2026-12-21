@@ -1,0 +1,50 @@
+name: Refresh open data snapshot
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to publish the refreshed data to"
+        required: false
+        default: "data-v2"
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      DATAGOVRW_NAME: ${{ secrets.DATAGOVRW_NAME }}
+      DATAGOVRW_EMAIL: ${{ secrets.DATAGOVRW_EMAIL }}
+      DATAGOVRW_PHONE: ${{ secrets.DATAGOVRW_PHONE }}
+      DATAGOVRW_USAGE_TYPE: ${{ secrets.DATAGOVRW_USAGE_TYPE }}
+      DATAGOVRW_PURPOSES: ${{ secrets.DATAGOVRW_PURPOSES }}
+      # rebuild reuses published daily CHIRPS / baseline files from this tag when not present locally
+      ACDC_DATA_RELEASE_TAG: ${{ inputs.release_tag || 'data-v2' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      # SAS is skipped cleanly (SKIPPED_NO_CONTACT_VARS) when the secrets are empty
+      - run: python -m src.ingest --rebuild
+      - run: pytest tests/test_features_and_policy.py tests/test_logic.py
+      - name: Publish data/processed/* (public, non-personal files only)
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.release_tag || 'data-v2' }}
+          name: ACDC-Engine Open Data Snapshot (${{ inputs.release_tag || 'data-v2' }})
+          files: |
+            data/processed/*
+            !data/processed/.gitkeep
+          fail_on_unmatched_files: true
+          body: |
+            Open-data snapshot refreshed by GitHub Actions (manual run).
+            Sources: HDX cod-ab-rwa (boundaries); CHIRPS v3.0 daily rainfall; Sentinel-2 C1 L2A (Earth Search);
+            Copernicus GLO-30 / WorldDEM-30 terrain; data.gov.rw SAS 2024 (included only when contact secrets are set).
+            Season 2024/25-A is partial (September 2024 only); see is_partial_season.
+            Attribution: produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved.
