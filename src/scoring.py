@@ -7,6 +7,7 @@ goes to MANUAL_REVIEW. RECOMMEND needs a calibrated scorer AND a configured poli
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import joblib
+import numpy as np
 import pandas as pd
 from pydantic import ValidationError
 
@@ -35,7 +37,7 @@ INPUT_FIELDS = tuple(FarmerProfile.model_fields)
 CREDIT_LOW, CREDIT_GOOD = 580, 670
 DELAY_HIGH_DAYS = 15
 LOAN_TO_INCOME_HIGH = 1.0
-STEEP_SLOPE_DEG = 20.0
+STEEP_SLOPE_DEG = C.STEEP_SLOPE_DEG
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,103 @@ def _verified_sha(path: Path, env_name: str) -> Optional[str]:
     return digest
 
 
+# ---------------------------------------------------------------- calibrated bundles (pickle-free)
+# Features a /predict request can supply. Gender and District are deliberately not model features.
+SERVABLE_FEATURES = tuple(f for f in INPUT_FIELDS if f not in ("Gender", "District", "as_of_date")) + ("slope_deg",)
+TARGETS = ("default", "churn")
+
+
+def encode_features(df: pd.DataFrame, feature_names: list, categories: dict) -> np.ndarray:
+    """Raw feature frame -> float matrix (numeric keep NaN; categoricals one-hot). Shared by train and serve."""
+    cols = []
+    for name in feature_names:
+        if name in categories:
+            values = df[name].astype(object).to_numpy()
+            cols += [np.array([v == cat for v in values], dtype=float) for cat in categories[name]]
+        else:
+            cols.append(pd.to_numeric(df[name], errors="raise").to_numpy(dtype=float, na_value=np.nan))
+    return np.column_stack(cols)
+
+
+def logistic_scores(X: np.ndarray, lr: dict) -> np.ndarray:
+    """Log-odds after train-split median imputation and scaling."""
+    filled = np.where(np.isnan(X), np.asarray(lr["median"]), X)
+    z = (filled - np.asarray(lr["mean"])) / np.asarray(lr["scale"])
+    return z @ np.asarray(lr["coef"]) + lr["intercept"]
+
+
+def apply_calibrator(scores: np.ndarray, cal: dict) -> np.ndarray:
+    """scores are raw log-odds."""
+    if cal["method"] == "sigmoid":
+        return 1.0 / (1.0 + np.exp(-(cal["a"] * scores + cal["b"])))
+    if cal["method"] == "isotonic":
+        return np.clip(np.interp(scores, cal["x"], cal["y"]), 0.0, 1.0)
+    raise ValueError(f"unknown calibration method {cal['method']!r}")
+
+
+class ModelBundle:
+    """Verified Default + Churn bundle written by src/train.py. Any inconsistency raises RuntimeError."""
+
+    def __init__(self, bundle_dir):
+        root = Path(bundle_dir)
+        raw = self._read(root / "manifest.json")
+        pinned = (os.environ.get("ACDC_BUNDLE_MANIFEST_SHA256") or "").strip().lower()
+        if pinned and hashlib.sha256(raw).hexdigest() != pinned:
+            raise RuntimeError("checksum mismatch for manifest.json; refusing to load")
+        try:
+            self.manifest = json.loads(raw.decode("utf-8"))
+            if self.manifest["bundle_schema_version"] != C.BUNDLE_SCHEMA_VERSION:
+                raise RuntimeError("unsupported bundle schema version; refusing to load")
+            if self.manifest["model_status"] != "CALIBRATED_SHADOW":
+                raise RuntimeError("bundle model_status is not CALIBRATED_SHADOW; refusing to load")
+            blobs = {}
+            for name, digest in self.manifest["artifacts"].items():
+                if Path(name).name != name:
+                    raise RuntimeError("artifact names must be plain file names; refusing to load")
+                blobs[name] = self._read(root / name)
+                if hashlib.sha256(blobs[name]).hexdigest() != digest:
+                    raise RuntimeError(f"checksum mismatch for {name}; refusing to load")
+            self.version = self.manifest["model_version"]
+            self.feature_names = list(self.manifest["feature_names"])
+            unservable = sorted(set(self.feature_names) - set(SERVABLE_FEATURES))
+            if unservable:
+                raise RuntimeError(f"bundle needs features the API cannot supply: {unservable}")
+            self.models = {t: self._load_target(blobs, t) for t in TARGETS}
+        except (KeyError, ValueError, TypeError) as e:
+            raise RuntimeError(f"invalid model bundle ({type(e).__name__}: {e}); refusing to load") from e
+
+    @staticmethod
+    def _read(path: Path) -> bytes:
+        if not path.is_file():
+            raise RuntimeError(f"bundle file missing: {path.name}; refusing to load")
+        return path.read_bytes()
+
+    @staticmethod
+    def _load_target(blobs: dict, target: str):
+        # a KeyError here means the manifest does not checksum a required file
+        params = json.loads(blobs[f"{target}_params.json"].decode("utf-8"))
+        booster = None
+        if params["serve_model"] == "xgboost":
+            from xgboost import Booster
+            booster = Booster()
+            booster.load_model(bytearray(blobs[f"{target}.ubj"]))
+        return params, booster
+
+    def __call__(self, profile: dict) -> tuple:
+        frame = pd.DataFrame([{f: profile.get(f) for f in self.feature_names}])
+        out = []
+        for t in TARGETS:
+            params, booster = self.models[t]
+            X = encode_features(frame, self.feature_names, params["categories"])
+            if booster is None:
+                scores = logistic_scores(X, params["logistic"])
+            else:
+                from xgboost import DMatrix
+                scores = booster.predict(DMatrix(X), output_margin=True).astype(float)
+            out.append(float(apply_calibrator(scores, params["calibrators"][params["serve_model"]])[0]))
+        return tuple(out)
+
+
 def load_district_slopes() -> dict:
     """{district name: mean slope deg} from the published DEM table (area proxy). {} if unavailable."""
     try:
@@ -93,12 +192,21 @@ def load_district_slopes() -> dict:
 class ScoringEngine:
     def __init__(self, policy: Optional[PolicyConfig] = None, model_dir: Path = MODEL_DIR,
                  slopes: Optional[dict] = None, scorer: Optional[Callable] = None,
-                 scorer_version: Optional[str] = None):
-        """scorer(profile_dict) -> (p_default, p_churn) is a calibrated model (tests inject one)."""
+                 scorer_version: Optional[str] = None, bundle_dir: Optional[Path] = None):
+        """scorer(profile_dict) -> (p_default, p_churn) is a calibrated model (tests inject one).
+        bundle_dir (or env ACDC_MODEL_BUNDLE_DIR) loads a verified bundle as the scorer; legacy joblib is skipped."""
+        self.bundle = None
+        if scorer is None:
+            bundle_dir = bundle_dir or os.environ.get("ACDC_MODEL_BUNDLE_DIR") or None
+            if bundle_dir:
+                self.bundle = ModelBundle(bundle_dir)
+                scorer, scorer_version = self.bundle, self.bundle.version
+        elif bundle_dir:
+            raise ValueError("pass either scorer or bundle_dir, not both")
         model_path, metrics_path = Path(model_dir) / "xgb_model.joblib", Path(model_dir) / "metrics.joblib"
         # verify BEFORE unpickling
-        model_sha = _verified_sha(model_path, "ACDC_MODEL_SHA256")
-        metrics_sha = _verified_sha(metrics_path, "ACDC_METRICS_SHA256")
+        model_sha = None if self.bundle else _verified_sha(model_path, "ACDC_MODEL_SHA256")
+        metrics_sha = None if self.bundle else _verified_sha(metrics_path, "ACDC_METRICS_SHA256")
         loaded = model_sha is not None and metrics_sha is not None
         self.model = joblib.load(model_path) if loaded else None
         self.metrics = joblib.load(metrics_path) if loaded else None
@@ -172,7 +280,13 @@ class ScoringEngine:
         elif self.scorer is None:
             blockers += ["LEGACY_PROTOTYPE_MODEL", "CHURN_MODEL_PENDING"]
         else:
-            p_default, p_churn = self.scorer(p)
+            inputs = p
+            if self.bundle is not None:
+                if "slope_deg" in self.bundle.feature_names:
+                    inputs = {**p, "slope_deg": self.slopes.get(p["District"])}
+                if any(inputs.get(n) is None for n in self.bundle.feature_names):
+                    evidence.append("DQ_MODEL_FEATURE_IMPUTED")
+            p_default, p_churn = self.scorer(inputs)
             if p_churn is None:
                 blockers.append("CHURN_MODEL_PENDING")
             if p_default is None:

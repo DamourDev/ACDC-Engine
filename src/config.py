@@ -84,6 +84,11 @@ LOSS = _env_float("ACDC_LOSS")      # per-default expected loss (None until cali
 MED_CUTOFF = _env_float("ACDC_MED_CUTOFF")
 CHURN_CUTOFF = _env_float("ACDC_CHURN_CUTOFF")
 
+# ---------------------------------------------------------------- model bundles (Phase 3)
+# Bump when the on-disk layout changes; the writer (src/train.py) and loader (src/scoring.py) must agree.
+BUNDLE_SCHEMA_VERSION = "1"
+STEEP_SLOPE_DEG = 20.0  # status: configured
+
 # ---------------------------------------------------------------- endpoints
 DATA_GOV_RW_API = "https://api.data.gov.rw/api/v1/datasets/public"
 DATA_GOV_RW_COLLECTION = "https://data.gov.rw/collections/360cab66-ac0e-4aa0-9c5e-43c52d0bf0a"
